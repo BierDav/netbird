@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,15 +28,20 @@ type Session struct {
 	spiR  uint64
 
 	ikeIn chan []byte
+	// Published after IKE_AUTH. Only the socket reader mutates this state.
+	peerRequests atomic.Pointer[peerRequests]
 	// esp receives inbound ESP datagrams once the Child SA is up.
 	espMu sync.RWMutex
 	esp   func([]byte)
 
-	mu        sync.Mutex
-	nextMsgID uint32
-	closed    bool
-	done      chan struct{}
-	readErr   error
+	mu            sync.Mutex
+	requestMu     sync.Mutex
+	nextMsgID     uint32
+	requestFailed bool
+	closed        bool
+	done          chan struct{}
+	childRetired  chan struct{}
+	readErr       error
 }
 
 // Connect runs IKE_SA_INIT and IKE_AUTH over conn, a UDP socket connected to
@@ -45,7 +51,7 @@ func Connect(ctx context.Context, conn net.Conn, gw netip.AddrPort, cfg Config) 
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{conn: conn, gw: gw, ikeIn: make(chan []byte, 16), done: make(chan struct{})}
+	s := &Session{conn: conn, gw: gw, ikeIn: make(chan []byte, 16), done: make(chan struct{}), childRetired: make(chan struct{})}
 	go s.read()
 	hs := &handshake{cfg: cfg, tr: s, gw: gw, spiI: randomUint64(), priv: priv, childInSPI: randomSPI()}
 	hs.ni = make([]byte, 32)
@@ -60,11 +66,24 @@ func Connect(ctx context.Context, conn net.Conn, gw netip.AddrPort, cfg Config) 
 		return nil, err
 	}
 	s.child, s.keys, s.spiI, s.spiR, s.nextMsgID = child, hs.keys, hs.spiI, hs.spiR, 2
+	s.peerRequests.Store(&peerRequests{keys: hs.keys, spiI: hs.spiI, spiR: hs.spiR, child: child})
 	return s, nil
 }
 
 // Child returns the negotiated Child SA.
 func (s *Session) Child() *Child { return s.child }
+
+// Done closes when the session stops receiving packets from its socket.
+func (s *Session) Done() <-chan struct{} { return s.done }
+
+// ChildRetired closes when the gateway deletes the active ESP association.
+func (s *Session) ChildRetired() <-chan struct{} { return s.childRetired }
+
+// Keepalive refreshes the UDP mapping for the session (RFC 3948 section 4).
+func (s *Session) Keepalive() error {
+	_, err := s.conn.Write([]byte{0xff})
+	return err
+}
 
 func (s *Session) writeIKE(b []byte) error {
 	_, err := s.conn.Write(append([]byte{0, 0, 0, 0}, b...))
@@ -97,12 +116,28 @@ func (s *Session) read() {
 		switch {
 		case n == 1 && buf[0] == 0xff: // NAT keepalive
 		case n >= 4+headerLen && buf[0]|buf[1]|buf[2]|buf[3] == 0:
+			if peer := s.peerRequests.Load(); peer != nil && buf[4+19]&flagResponse == 0 {
+				if err := peer.handle(s, buf[4:n]); err != nil {
+					if errors.Is(err, errPeerDeletedChild) {
+						close(s.childRetired)
+						continue
+					}
+					s.readErr = err
+					return
+				}
+				continue
+			}
 			m := append([]byte(nil), buf[4:n]...)
 			select {
 			case s.ikeIn <- m:
 			default:
 			}
 		case n >= 8:
+			select {
+			case <-s.childRetired:
+				continue
+			default:
+			}
 			s.espMu.RLock()
 			f := s.esp
 			s.espMu.RUnlock()
@@ -120,6 +155,8 @@ func (s *Session) stopReader() {
 
 // Close deletes the IKE SA at the gateway, best effort, and closes the socket.
 func (s *Session) Close() error {
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -129,6 +166,32 @@ func (s *Session) Close() error {
 	id := s.nextMsgID
 	s.nextMsgID++
 	s.mu.Unlock()
+	defer s.stopReader()
+
+	select {
+	case <-s.childRetired:
+		// Keep the cached acknowledgment available for a retransmission.
+		grace := time.NewTimer(time.Second)
+		defer grace.Stop()
+		select {
+		case <-s.done:
+			return nil
+		case <-grace.C:
+		}
+	default:
+	}
+
+	// An unanswered request occupies the peer's receive window (RFC 7296 §2.3).
+	if s.requestFailed {
+		return nil
+	}
+	select {
+	case <-s.done:
+		if errors.Is(s.readErr, errPeerDeletedIKE) {
+			return nil
+		}
+	default:
+	}
 
 	del := payload{payloadDelete, []byte{protoIKE, 0, 0, 0}}
 	h := header{spiI: s.spiI, spiR: s.spiR, exchange: exchangeInformational, flags: flagInitiator, msgID: id}
@@ -142,6 +205,5 @@ func (s *Session) Close() error {
 	wait, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	_, _ = s.readIKE(wait)
-	s.stopReader()
 	return errors.Join(errs...)
 }

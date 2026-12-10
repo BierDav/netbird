@@ -777,6 +777,7 @@ func (e *Engine) Start(netbirdConfig *mgmProto.NetbirdConfig, mgmtURL *url.URL) 
 		WGInterface:         e.wgInterface,
 		StatusRecorder:      e.statusRecorder,
 		RelayManager:        e.relayManager,
+		NetEvents:           e.netMgr,
 		StateManager:        e.stateManager,
 		DNSServer:           dnsServer,
 		PeerStore:           e.peerStore,

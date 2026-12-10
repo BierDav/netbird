@@ -1,6 +1,8 @@
 package routemanager
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -20,13 +22,38 @@ import (
 // A partial failure (e.g. an unknown ID mixed with valid ones) still applies
 // the valid IDs to the routing table; the unknown ones are reported in the
 // returned error.
-func (m *DefaultManager) SelectRoutes(ids []route.NetID, appendRoute bool) error {
-	err := m.selectRoutes(ids, appendRoute)
+func (m *DefaultManager) SelectRoutes(ctx context.Context, ids []route.NetID, appendRoute bool) error {
+	m.mux.Lock()
+	defer m.mux.Unlock()
+	routesMap := m.clientRoutesWithNetIDLocked()
+	var previous []byte
+	if m.localExitAvailableLocked(m.clientRoutes) && slices.Contains(ids, m.localExit.route.NetID) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if id != m.localExit.route.NetID && isExitNodeRoutes(routesMap[id]) {
+				return errors.New("select only one exit node at a time")
+			}
+		}
+		var err error
+		previous, err = m.routeSelector.MarshalJSON()
+		if err != nil {
+			return fmt.Errorf("snapshot route selection: %w", err)
+		}
+	}
+	err := m.selectRoutesFrom(ids, appendRoute, routesMap)
 	// Apply regardless of err: selectRoutes already selects the valid part of a
 	// partial request, and skipping this on error would leave those routes
 	// selected in the selector but never installed in the routing table.
-	m.TriggerSelection(m.GetClientRoutes())
-	return err
+	applyErr := m.triggerSelectionLocked(ctx, m.clientRoutes)
+	if applyErr == nil || previous == nil {
+		return errors.Join(err, applyErr)
+	}
+	if restoreErr := m.routeSelector.UnmarshalJSON(previous); restoreErr != nil {
+		return errors.Join(err, applyErr, fmt.Errorf("restore route selection: %w", restoreErr))
+	}
+	return errors.Join(err, applyErr, m.triggerSelectionLocked(m.ctx, m.clientRoutes))
 }
 
 // DeselectRoutes removes the routes with the given network IDs from the
@@ -35,16 +62,20 @@ func (m *DefaultManager) SelectRoutes(ids []route.NetID, appendRoute bool) error
 // still applies the valid IDs to the routing table; the unknown ones are
 // reported in the returned error.
 func (m *DefaultManager) DeselectRoutes(ids []route.NetID) error {
-	err := m.deselectRoutes(ids)
+	m.mux.Lock()
+	defer m.mux.Unlock()
+	err := m.deselectRoutesFrom(ids, m.clientRoutesWithNetIDLocked())
 	// Apply regardless of err: deselectRoutes already deselects the valid part
 	// of a partial request, and skipping this on error would leave those routes
 	// installed in the routing table despite being marked deselected.
-	m.TriggerSelection(m.GetClientRoutes())
-	return err
+	return errors.Join(err, m.triggerSelectionLocked(m.ctx, m.clientRoutes))
 }
 
 func (m *DefaultManager) deselectRoutes(ids []route.NetID) error {
-	routesMap := m.GetClientRoutesWithNetID()
+	return m.deselectRoutesFrom(ids, m.GetClientRoutesWithNetID())
+}
+
+func (m *DefaultManager) deselectRoutesFrom(ids []route.NetID, routesMap map[route.NetID][]*route.Route) error {
 	routes := route.ExpandV6ExitPairs(slices.Clone(ids), routesMap)
 
 	log.Debugf("deselecting routes with ids: %v", routes)
@@ -59,8 +90,12 @@ func (m *DefaultManager) deselectRoutes(ids []route.NetID) error {
 // SelectAllRoutes selects every available route and applies the selection.
 // Exit nodes stay mutually exclusive: at most one remains active.
 func (m *DefaultManager) SelectAllRoutes() {
+	m.mux.Lock()
+	defer m.mux.Unlock()
 	m.selectAllRoutes()
-	m.TriggerSelection(m.GetClientRoutes())
+	if err := m.triggerSelectionLocked(m.ctx, m.clientRoutes); err != nil {
+		log.Warnf("apply network selection: %v", err)
+	}
 }
 
 func (m *DefaultManager) selectAllRoutes() {
@@ -70,19 +105,24 @@ func (m *DefaultManager) selectAllRoutes() {
 	// management's auto-apply flags — which may mark several at once.
 	// Reconcile immediately so at most one exit node stays active instead of
 	// waiting for the next network map to enforce it.
-	m.mux.Lock()
-	defer m.mux.Unlock()
 	m.updateRouteSelectorFromManagement(m.clientRoutes)
 }
 
 // DeselectAllRoutes deselects every route and applies the change.
 func (m *DefaultManager) DeselectAllRoutes() {
+	m.mux.Lock()
+	defer m.mux.Unlock()
 	m.routeSelector.DeselectAllRoutes()
-	m.TriggerSelection(m.GetClientRoutes())
+	if err := m.triggerSelectionLocked(m.ctx, m.clientRoutes); err != nil {
+		log.Warnf("apply network deselection: %v", err)
+	}
 }
 
 func (m *DefaultManager) selectRoutes(ids []route.NetID, appendRoute bool) error {
-	routesMap := m.GetClientRoutesWithNetID()
+	return m.selectRoutesFrom(ids, appendRoute, m.GetClientRoutesWithNetID())
+}
+
+func (m *DefaultManager) selectRoutesFrom(ids []route.NetID, appendRoute bool, routesMap map[route.NetID][]*route.Route) error {
 	routes := route.ExpandV6ExitPairs(slices.Clone(ids), routesMap)
 	allIDs := maps.Keys(routesMap)
 

@@ -777,7 +777,7 @@ func (c *Client) SelectRoute(id string) error {
 	}
 
 	log.Debugf("select route with id: %s", id)
-	if err := routeManager.SelectRoutes(toNetIDs([]string{id}), true); err != nil {
+	if err := routeManager.SelectRoutes(context.Background(), toNetIDs([]string{id}), true); err != nil {
 		log.Debugf("error when selecting routes: %s", err)
 		return err
 	}

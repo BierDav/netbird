@@ -1,8 +1,8 @@
 # fork-kit (https://github.com/BierDav/fork-kit) keeps this fork merged with
 # upstream's latest release through one sync pull request. See
 # docs/custom-fork.md. The sync runs centrally (BierDav/fork-kit,
-# sync-forks.yml); this repository holds no App key and runs only the guard
-# (.github/workflows/fork-kit.yml).
+# sync-forks.yml). The fork holds no App key. The guard and client checks run
+# in .github/workflows/fork-kit.yml and .github/workflows/fork-client.yml.
 
 [upstream]
 url = "https://github.com/netbirdio/netbird.git"
@@ -18,9 +18,24 @@ workflow_changes = "push"
 [ledger]
 ignore = [".github/**", "docs/custom-fork.md"]
 
-# Patches go here as they land, e.g. the Norton VPN exits:
-# [[patch]]
-# id = "norton-exits"
-# summary = "..."
-# paths = ["client/internal/norton/**"]
-# tests = ["go test ./client/internal/norton/..."]
+[[patch]]
+id = "norton-exits"
+summary = "Expose the Norton Vienna IKEv2 tunnel as a local NetBird exit on macOS and Linux."
+paths = [
+  "client/internal/engine.go",
+  "client/internal/norton/**",
+  "client/internal/routemanager/local_exit*.go",
+  "client/internal/routemanager/manager.go",
+  "client/internal/routemanager/selection.go",
+  "client/internal/routemanager/systemops/local_exit*.go",
+  "client/internal/stdnet/filter.go",
+  "client/internal/stdnet/wgdetector_test.go",
+  "client/internal/routemanager/mock.go",
+  "client/internal/routemanager/selection_test.go",
+  "client/server/network.go",
+  "client/android/client.go",
+  "client/ios/NetBirdSDK/client.go",
+]
+tests = [
+  "go test -race -short ./client/internal/norton/... ./client/internal/routemanager/... ./client/internal/routeselector ./client/internal/stdnet ./client/netevents/...",
+]
