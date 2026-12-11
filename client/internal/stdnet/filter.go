@@ -15,6 +15,11 @@ func InterfaceFilter(disallowList []string, detector *WGDetector) func(string) b
 			return false
 		}
 
+		// The Norton TUN has an egress address that peers cannot reach directly.
+		if runtime.GOOS == "linux" && strings.HasPrefix(iFace, "nb-norton") {
+			return false
+		}
+
 		for _, s := range disallowList {
 			if strings.HasPrefix(iFace, s) && runtime.GOOS != "ios" {
 				return false

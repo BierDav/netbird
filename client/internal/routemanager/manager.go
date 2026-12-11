@@ -40,6 +40,7 @@ import (
 	"github.com/netbirdio/netbird/client/internal/routeselector"
 	"github.com/netbirdio/netbird/client/internal/statemanager"
 	nbnet "github.com/netbirdio/netbird/client/net"
+	"github.com/netbirdio/netbird/client/netevents"
 	nbdns "github.com/netbirdio/netbird/dns"
 	"github.com/netbirdio/netbird/route"
 	relayClient "github.com/netbirdio/netbird/shared/relay/client"
@@ -52,7 +53,7 @@ type Manager interface {
 	UpdateRoutes(updateSerial uint64, serverRoutes map[route.ID]*route.Route, clientRoutes route.HAMap, useNewDNSRoute bool) error
 	ClassifyRoutes(newRoutes []*route.Route) (map[route.ID]*route.Route, route.HAMap)
 	TriggerSelection(route.HAMap)
-	SelectRoutes(ids []route.NetID, appendRoute bool) error
+	SelectRoutes(ctx context.Context, ids []route.NetID, appendRoute bool) error
 	DeselectRoutes(ids []route.NetID) error
 	SelectAllRoutes()
 	DeselectAllRoutes()
@@ -77,6 +78,7 @@ type ManagerConfig struct {
 	WGInterface         iface.WGIface
 	StatusRecorder      *peer.Status
 	RelayManager        *relayClient.Manager
+	NetEvents           *netevents.Manager
 	StateManager        *statemanager.Manager
 	DNSServer           dns.Server
 	PeerStore           *peerstore.Store
@@ -97,6 +99,7 @@ type DefaultManager struct {
 	stopped              bool // guarded by mux
 	statusRecorder       *peer.Status
 	relayMgr             *relayClient.Manager
+	netEvents            *netevents.Manager
 	wgInterface          iface.WGIface
 	pubKey               string
 	notifier             *notifier.Notifier
@@ -113,6 +116,7 @@ type DefaultManager struct {
 	disableClientRoutes bool
 	disableServerRoutes bool
 	activeRoutes        map[route.HAUniqueID]client.RouteHandler
+	localExit           *localExit
 	fakeIPManager       *fakeip.Manager
 	dnsForwarderPort    atomic.Uint32
 }
@@ -134,6 +138,7 @@ func NewManager(config ManagerConfig) *DefaultManager {
 		dnsRouteInterval:    config.DNSRouteInterval,
 		clientNetworks:      make(map[route.HAUniqueID]*client.Watcher),
 		relayMgr:            config.RelayManager,
+		netEvents:           config.NetEvents,
 		sysOps:              sysOps,
 		statusRecorder:      config.StatusRecorder,
 		wgInterface:         config.WGInterface,
@@ -259,6 +264,19 @@ func (m *DefaultManager) Init() error {
 	if err := m.sysOps.SetupRouting(ips, m.stateManager, nbnet.AdvancedRouting()); err != nil {
 		return fmt.Errorf("setup routing: %w", err)
 	}
+	if nbnet.AdvancedRouting() && !netstack.IsEnabled() {
+		local, err := configuredLocalExit(m.sysOps, m.netEvents)
+		switch {
+		case errors.Is(err, errLocalExitUnavailable):
+		case err != nil:
+			log.Warnf("Norton exits unavailable: %v", err)
+		default:
+			m.localExit = local
+			if !m.routeSelector.HasUserSelectionForRoute(local.route.NetID) {
+				m.routeSelector.SetExclusiveExitNode("", []route.NetID{local.route.NetID})
+			}
+		}
+	}
 
 	log.Info("Routing setup complete")
 	return nil
@@ -315,6 +333,17 @@ func (m *DefaultManager) SetDNSForwarderPort(port uint16) {
 // Stop stops the manager watchers and clean firewall rules
 func (m *DefaultManager) Stop(stateManager *statemanager.Manager) {
 	m.stop()
+	m.mux.Lock()
+	if m.stopped {
+		m.mux.Unlock()
+		return
+	}
+	m.stopped = true
+	if err := m.localExit.stop(); err != nil {
+		log.Warnf("clean up local exit: %v", err)
+	}
+	m.localExit = nil
+	m.mux.Unlock()
 	m.shutdownWg.Wait()
 	if m.serverRouter != nil {
 		m.serverRouter.CleanUp()
@@ -330,10 +359,6 @@ func (m *DefaultManager) Stop(stateManager *statemanager.Manager) {
 			log.Errorf("Error flushing allowed IPs ref counter: %v", err)
 		}
 	}
-
-	m.mux.Lock()
-	m.stopped = true
-	m.mux.Unlock()
 
 	if !nbnet.CustomRoutingDisabled() && !m.disableClientRoutes {
 		if err := m.sysOps.CleanupRouting(stateManager, nbnet.AdvancedRouting()); err != nil {
@@ -446,6 +471,9 @@ func (m *DefaultManager) UpdateRoutes(
 
 	m.mux.Lock()
 	defer m.mux.Unlock()
+	if m.stopped {
+		return nil
+	}
 	m.useNewDNSRoute = useNewDNSRoute
 
 	var merr *multierror.Error
@@ -454,13 +482,52 @@ func (m *DefaultManager) UpdateRoutes(
 			m.enableFakeIPRoutes()
 		}
 
+		var previousSelection []byte
+		if m.localExitSelectedLocked(clientRoutes) && m.localExit.tunnel == nil {
+			var err error
+			previousSelection, err = m.routeSelector.MarshalJSON()
+			if err != nil {
+				return fmt.Errorf("snapshot route selection: %w", err)
+			}
+		}
 		// Update route selector based on management server's isSelected status
 		m.updateRouteSelectorFromManagement(clientRoutes)
+		localSelected := m.localExitSelectedLocked(clientRoutes)
+		if !localSelected {
+			if err := m.localExit.stop(); err != nil {
+				merr = multierror.Append(merr, err)
+			}
+		}
 
 		filteredClientRoutes := m.routeSelector.FilterSelectedExitNodes(clientRoutes)
 
-		if err := m.updateSystemRoutes(filteredClientRoutes); err != nil {
-			merr = multierror.Append(merr, fmt.Errorf("update system routes: %w", err))
+		restoringLocalExit := localSelected && m.localExit.tunnel == nil
+		applyErr := m.updateSystemRoutes(filteredClientRoutes)
+		if applyErr != nil {
+			applyErr = fmt.Errorf("update system routes: %w", applyErr)
+		} else if restoringLocalExit {
+			applyErr = m.localExit.start(m.ctx, m.ctx)
+		}
+		if applyErr != nil {
+			merr = multierror.Append(merr, applyErr)
+			if restoringLocalExit {
+				// A persisted selection may outlive its gateway or credentials.
+				// Publish the deselection only after restoring the available routes.
+				if err := m.routeSelector.UnmarshalJSON(previousSelection); err != nil {
+					merr = multierror.Append(merr, fmt.Errorf("restore route selection: %w", err))
+				}
+				m.routeSelector.SetExclusiveExitNode("", []route.NetID{m.localExit.route.NetID})
+				m.updateRouteSelectorFromManagement(clientRoutes)
+				filteredClientRoutes = m.routeSelector.FilterSelectedExitNodes(clientRoutes)
+				if err := m.updateSystemRoutes(filteredClientRoutes); err != nil {
+					merr = multierror.Append(merr, fmt.Errorf("restore system routes: %w", err))
+				}
+				if err := m.stateManager.UpdateState((*SelectorState)(m.routeSelector)); err != nil {
+					merr = multierror.Append(merr, fmt.Errorf("update restored route selection: %w", err))
+				} else if err := m.stateManager.PersistState(m.ctx); err != nil {
+					merr = multierror.Append(merr, fmt.Errorf("persist restored route selection: %w", err))
+				}
+			}
 		}
 
 		m.updateClientNetworks(updateSerial, filteredClientRoutes)
@@ -563,10 +630,19 @@ func (m *DefaultManager) GetActiveClientRoutes() route.HAMap {
 func (m *DefaultManager) GetClientRoutesWithNetID() map[route.NetID][]*route.Route {
 	m.mux.Lock()
 	defer m.mux.Unlock()
+	return m.clientRoutesWithNetIDLocked()
+}
 
+func (m *DefaultManager) clientRoutesWithNetIDLocked() map[route.NetID][]*route.Route {
 	routes := make(map[route.NetID][]*route.Route, len(m.clientRoutes))
 	for id, v := range m.clientRoutes {
 		routes[id.NetID()] = v
+	}
+	if m.localExit != nil {
+		local := *m.localExit.route
+		if _, exists := routes[local.NetID]; !exists {
+			routes[local.NetID] = []*route.Route{&local}
+		}
 	}
 	return routes
 }
@@ -575,13 +651,28 @@ func (m *DefaultManager) GetClientRoutesWithNetID() map[route.NetID][]*route.Rou
 func (m *DefaultManager) TriggerSelection(networks route.HAMap) {
 	m.mux.Lock()
 	defer m.mux.Unlock()
+	if err := m.triggerSelectionLocked(m.ctx, networks); err != nil {
+		log.Warnf("apply local exit selection: %v", err)
+	}
+}
+
+func (m *DefaultManager) triggerSelectionLocked(ctx context.Context, networks route.HAMap) error {
+	if m.stopped {
+		return nil
+	}
+	localSelected := m.localExitSelectedLocked(networks)
+	var localErr error
+	if !localSelected {
+		localErr = m.localExit.stop()
+	}
 
 	networks = m.routeSelector.FilterSelectedExitNodes(networks)
 
 	m.notifier.OnNewRoutes(networks)
 
-	if err := m.updateSystemRoutes(networks); err != nil {
-		log.Errorf("failed to update system routes during selection: %v", err)
+	routeErr := m.updateSystemRoutes(networks)
+	if routeErr != nil {
+		log.Errorf("failed to update system routes during selection: %v", routeErr)
 	}
 
 	m.stopObsoleteClients(networks)
@@ -616,6 +707,14 @@ func (m *DefaultManager) TriggerSelection(networks route.HAMap) {
 		}()
 		clientNetworkWatcher.SendUpdate(client.RoutesUpdate{Routes: routes})
 	}
+	if localSelected {
+		if routeErr != nil {
+			return routeErr
+		}
+		if err := m.localExit.start(ctx, m.ctx); err != nil {
+			return err
+		}
+	}
 
 	if err := m.stateManager.UpdateState((*SelectorState)(m.routeSelector)); err != nil {
 		log.Errorf("failed to update state: %v", err)
@@ -624,6 +723,7 @@ func (m *DefaultManager) TriggerSelection(networks route.HAMap) {
 	// A selection change flips Network.selected without altering the candidate
 	// set, so bump the revision to push the new state to the UI.
 	m.statusRecorder.BumpNetworksRevision()
+	return localErr
 }
 
 // stopObsoleteClients stops the client network watcher for the networks that are not in the new list
@@ -752,12 +852,20 @@ func (m *DefaultManager) updateRouteSelectorFromManagement(clientRoutes route.HA
 	}
 
 	info := m.collectExitNodeInfo(clientRoutes)
+	if m.localExitAvailableLocked(clientRoutes) {
+		id := m.localExit.route.NetID
+		info.allIDs = append(info.allIDs, id)
+		if m.routeSelector.HasUserSelectionForRoute(id) {
+			m.categorizeUserSelection(id, &info)
+		}
+	}
 	if len(info.allIDs) == 0 {
 		return
 	}
 
 	preferred := pickPreferredExitNode(info)
 	m.enforceSingleExitNode(preferred, info.allIDs)
+	m.mirrorV6ExitPairSelections(clientRoutes)
 	m.logExitNodeUpdate(info, preferred)
 }
 

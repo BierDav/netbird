@@ -148,7 +148,7 @@ func newPartialFailureTestManager() *DefaultManager {
 func TestSelectRoutes_PartialFailureStillInstallsValidRoute(t *testing.T) {
 	m := newPartialFailureTestManager()
 
-	err := m.SelectRoutes([]route.NetID{"missing", "lan"}, false)
+	err := m.SelectRoutes(t.Context(), []route.NetID{"missing", "lan"}, false)
 
 	assert.Error(t, err, "the unknown id must still be reported")
 	assert.Contains(t, m.activeRoutes, route.HAUniqueID("lan|192.168.1.0/24"), "the valid route must be installed despite the error")
@@ -160,7 +160,7 @@ func TestSelectRoutes_PartialFailureStillInstallsValidRoute(t *testing.T) {
 func TestDeselectRoutes_PartialFailureStillRemovesValidRoute(t *testing.T) {
 	m := newPartialFailureTestManager()
 
-	require.NoError(t, m.SelectRoutes([]route.NetID{"lan", "other"}, false))
+	require.NoError(t, m.SelectRoutes(t.Context(), []route.NetID{"lan", "other"}, false))
 	require.Contains(t, m.activeRoutes, route.HAUniqueID("lan|192.168.1.0/24"))
 	require.Contains(t, m.activeRoutes, route.HAUniqueID("other|10.1.2.0/24"))
 
@@ -177,10 +177,10 @@ func TestDeselectRoutes_PartialFailureStillRemovesValidRoute(t *testing.T) {
 func TestSelectRoutes_TotalFailureLeavesInstalledRoutesAlone(t *testing.T) {
 	m := newPartialFailureTestManager()
 
-	require.NoError(t, m.SelectRoutes([]route.NetID{"lan", "other"}, false))
+	require.NoError(t, m.SelectRoutes(t.Context(), []route.NetID{"lan", "other"}, false))
 	installed := maps.Keys(m.activeRoutes)
 
-	err := m.SelectRoutes([]route.NetID{"missing"}, false)
+	err := m.SelectRoutes(t.Context(), []route.NetID{"missing"}, false)
 
 	assert.Error(t, err, "the unknown id must still be reported")
 	assert.ElementsMatch(t, installed, maps.Keys(m.activeRoutes), "a fully invalid request must not disturb the routing table")

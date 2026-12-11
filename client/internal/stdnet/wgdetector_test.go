@@ -102,6 +102,16 @@ func TestInterfaceFilter(t *testing.T) {
 		assert.Equal(t, int64(0), calls.Load(), "a name settled by prefix must not reach the probe")
 	})
 
+	t.Run("the Norton tunnel is rejected without probing", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("the Norton tunnel uses this interface name on Linux")
+		}
+		detector, calls := newCountingDetector(t, time.Minute, false)
+		filter := InterfaceFilter(nil, detector)
+		assert.False(t, filter("nb-norton0"), "the Norton egress interface must never be offered to ICE")
+		assert.Equal(t, int64(0), calls.Load(), "the Norton tunnel name must not reach the probe")
+	})
+
 	t.Run("a disallowed interface is rejected without probing", func(t *testing.T) {
 		if runtime.GOOS == "ios" {
 			t.Skip("the disallow list is not applied on iOS")

@@ -620,7 +620,7 @@ func (c *Client) SelectRoute(id string) error {
 		return err
 	}
 
-	return manager.SelectRoutes([]route.NetID{route.NetID(id)}, true)
+	return manager.SelectRoutes(context.Background(), []route.NetID{route.NetID(id)}, true)
 }
 
 func (c *Client) DeselectRoute(id string) error {

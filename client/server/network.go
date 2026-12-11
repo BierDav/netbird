@@ -138,7 +138,7 @@ func (s *Server) ListNetworks(context.Context, *proto.ListNetworksRequest) (*pro
 }
 
 // SelectNetworks selects specific networks based on the client request.
-func (s *Server) SelectNetworks(_ context.Context, req *proto.SelectNetworksRequest) (*proto.SelectNetworksResponse, error) {
+func (s *Server) SelectNetworks(ctx context.Context, req *proto.SelectNetworksRequest) (*proto.SelectNetworksResponse, error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
@@ -162,7 +162,7 @@ func (s *Server) SelectNetworks(_ context.Context, req *proto.SelectNetworksRequ
 
 	if req.GetAll() {
 		routeManager.SelectAllRoutes()
-	} else if err := routeManager.SelectRoutes(toNetIDs(req.GetNetworkIDs()), req.GetAppend()); err != nil {
+	} else if err := routeManager.SelectRoutes(ctx, toNetIDs(req.GetNetworkIDs()), req.GetAppend()); err != nil {
 		return nil, err
 	}
 

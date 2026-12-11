@@ -59,7 +59,7 @@ func (m *MockManager) TriggerSelection(networks route.HAMap) {
 }
 
 // SelectRoutes mock implementation of SelectRoutes from Manager interface
-func (m *MockManager) SelectRoutes(ids []route.NetID, appendRoute bool) error {
+func (m *MockManager) SelectRoutes(_ context.Context, ids []route.NetID, appendRoute bool) error {
 	if m.SelectRoutesFunc != nil {
 		return m.SelectRoutesFunc(ids, appendRoute)
 	}
