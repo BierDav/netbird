@@ -10,6 +10,8 @@ import (
 	"github.com/netbirdio/netbird/route"
 )
 
+var errLocalExitUnavailable = errors.New("local exit is unavailable")
+
 // localExit is owned by the route manager and guarded by its mutex.
 type localExit struct {
 	route       *route.Route

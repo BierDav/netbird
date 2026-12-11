@@ -56,20 +56,22 @@ type handshake struct {
 	nr   []byte
 	priv *ecdh.PrivateKey
 
-	msg1, msg2   []byte
-	keys         *ikeKeys
-	fragment     bool
-	sigSHA256    bool
-	childInSPI   uint32
-	reassembly   reassembly
-	serverChain  []*x509.Certificate
-	responseTime time.Duration
+	msg1, msg2  []byte
+	keys        *ikeKeys
+	fragment    bool
+	sigSHA256   bool
+	childInSPI  uint32
+	reassembly  reassembly
+	serverChain []*x509.Certificate
 }
 
 var retransmits = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
 
 // errTimeout means the gateway never answered.
 var errTimeout = errors.New("gateway did not answer")
+
+// errIgnoreResponse means the datagram did not satisfy the exchange.
+var errIgnoreResponse = errors.New("ignore IKE response")
 
 func randomUint64() uint64 {
 	var b [8]byte
@@ -122,6 +124,9 @@ func (hs *handshake) exchange(ctx context.Context, reqs [][]byte, msgID uint32, 
 				continue
 			}
 			ps, err := accept(m)
+			if errors.Is(err, errIgnoreResponse) {
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -161,7 +166,7 @@ func (hs *handshake) saInit(ctx context.Context) error {
 		rps, err := hs.exchange(ctx, [][]byte{hs.msg1}, 0, func(m []byte) ([]payload, error) {
 			h, err := parseHeader(m)
 			if err != nil {
-				return nil, nil
+				return nil, errIgnoreResponse
 			}
 			ps, err := decodePayloads(h.next, m[headerLen:])
 			if err != nil {
@@ -262,7 +267,7 @@ func (hs *handshake) auth(ctx context.Context) (*Child, error) {
 	rps, err := hs.exchange(ctx, reqs, 1, func(m []byte) ([]payload, error) {
 		rh, inner, frag, err := openMessage(hs.keys, m)
 		if err != nil {
-			return nil, nil // not authentic; keep waiting
+			return nil, errIgnoreResponse
 		}
 		if frag == nil {
 			return inner, nil

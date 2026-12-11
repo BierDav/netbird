@@ -27,11 +27,11 @@ func (s *Session) CheckLiveness(ctx context.Context) error {
 	_, err := exchange.exchange(ctx, requests, id, func(message []byte) ([]payload, error) {
 		reply, err := parseHeader(message)
 		if err != nil || reply.spiR != s.spiR || reply.exchange != exchangeInformational || reply.flags&flagInitiator != 0 || reply.next != payloadSK {
-			return nil, nil
+			return nil, errIgnoreResponse
 		}
 		_, inner, fragment, err := openMessage(s.keys, message)
 		if err != nil || fragment != nil || len(inner) != 0 {
-			return nil, nil
+			return nil, errIgnoreResponse
 		}
 		return []payload{}, nil
 	})

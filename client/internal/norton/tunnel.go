@@ -48,7 +48,7 @@ type dataSession struct {
 // Open authenticates the gateway and creates an interface ready for routing.
 func (g *Gateway) Open(ctx, lifetime context.Context, idle time.Duration) (*Tunnel, error) {
 	if idle <= 0 {
-		return nil, errors.New("Norton idle timeout must be positive")
+		return nil, errors.New("idle timeout must be positive")
 	}
 	session, err := g.openDataSession(ctx)
 	if err != nil {
@@ -146,13 +146,17 @@ func (t *Tunnel) run(ctx context.Context, gateway *Gateway, session *dataSession
 	disconnect := func() {
 		if cancelProbe != nil {
 			grace := time.NewTimer(livenessCloseGrace)
+			var probeErr error
 			select {
-			case <-probeResult:
+			case probeErr = <-probeResult:
 			case <-grace.C:
 				cancelProbe()
-				<-probeResult
+				probeErr = <-probeResult
 			}
 			grace.Stop()
+			if probeErr != nil && !errors.Is(probeErr, context.Canceled) {
+				log.Debugf("Norton gateway liveness during shutdown: %v", probeErr)
+			}
 			cancelProbe()
 			probeResult, cancelProbe = nil, nil
 		}

@@ -23,7 +23,7 @@ type peerRequests struct {
 func (p *peerRequests) handle(s *Session, message []byte) error {
 	h, err := parseHeader(message)
 	if err != nil || h.spiI != p.spiI || h.spiR != p.spiR || h.flags&(flagInitiator|flagResponse) != 0 || h.exchange != exchangeInformational || h.next != payloadSK {
-		return nil
+		return nil //nolint:nilerr // Unrelated datagrams must not interrupt the session.
 	}
 	// RFC 7296 sections 2.1 to 2.3 require retransmitting the cached response
 	// for an identical request inside the one-message receive window.
@@ -35,7 +35,7 @@ func (p *peerRequests) handle(s *Session, message []byte) error {
 	}
 	_, payloads, fragment, err := openMessage(p.keys, message)
 	if err != nil || fragment != nil {
-		return nil
+		return nil //nolint:nilerr // Discard packets this handler cannot authenticate or decode.
 	}
 	responsePayloads, retired, validDelete := p.deleteResponse(payloads)
 	if len(payloads) != 0 && !validDelete {

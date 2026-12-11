@@ -266,11 +266,13 @@ func (m *DefaultManager) Init() error {
 	}
 	if nbnet.AdvancedRouting() && !netstack.IsEnabled() {
 		local, err := configuredLocalExit(m.sysOps, m.netEvents)
-		if err != nil {
+		switch {
+		case errors.Is(err, errLocalExitUnavailable):
+		case err != nil:
 			log.Warnf("Norton exits unavailable: %v", err)
-		} else {
+		default:
 			m.localExit = local
-			if local != nil && !m.routeSelector.HasUserSelectionForRoute(local.route.NetID) {
+			if !m.routeSelector.HasUserSelectionForRoute(local.route.NetID) {
 				m.routeSelector.SetExclusiveExitNode("", []route.NetID{local.route.NetID})
 			}
 		}

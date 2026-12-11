@@ -30,7 +30,7 @@ const (
 func configuredLocalExit(sysOps *systemops.SysOps, events *netevents.Manager) (*localExit, error) {
 	certPath, keyPath := os.Getenv(nortonCertEnv), os.Getenv(nortonKeyEnv)
 	if certPath == "" && keyPath == "" {
-		return nil, nil
+		return nil, errLocalExitUnavailable
 	}
 	if certPath == "" || keyPath == "" {
 		return nil, fmt.Errorf("set both %s and %s", nortonCertEnv, nortonKeyEnv)
